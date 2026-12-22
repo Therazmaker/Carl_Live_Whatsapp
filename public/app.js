@@ -2,6 +2,12 @@ const $ = (id) => document.getElementById(id);
 
 const waBadge = $('waBadge');
 const geminiBadge = $('geminiBadge');
+const tokenBadge = $('tokenBadge');
+const tokTotal = $('tokTotal');
+const tokInput = $('tokInput');
+const tokOutput = $('tokOutput');
+const tokLast = $('tokLast');
+const btnResetTokens = $('btnResetTokens');
 const waQrBox = $('waQrBox');
 const waQrImg = $('waQrImg');
 const waConnectedBox = $('waConnectedBox');
@@ -413,6 +419,10 @@ function connectSocket() {
       case 'tool_event':
         appendToolEvent(msg.name, msg.args, msg.result);
         break;
+
+      case 'gemini_usage':
+        renderUsage(msg.usage);
+        break;
     }
   };
 
@@ -523,6 +533,37 @@ $('simForm').addEventListener('submit', async (e) => {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ senderName, text }),
   });
+});
+
+const numFmt = new Intl.NumberFormat('es-PE');
+
+function renderUsage(u) {
+  if (!u) return;
+  const total = u.totalTokens || 0;
+  const input = u.inputTokens || 0;
+  const output = u.outputTokens || 0;
+  const last = u.lastTurn?.totalTokens || 0;
+
+  tokenBadge.textContent = `Tokens: ${numFmt.format(total)}`;
+  tokTotal.textContent = numFmt.format(total);
+  tokInput.textContent = numFmt.format(input);
+  tokOutput.textContent = numFmt.format(output);
+  tokLast.textContent = numFmt.format(last);
+
+  const details = [];
+  if (u.inputAudioTokens) details.push(`Audio in: ${numFmt.format(u.inputAudioTokens)}`);
+  if (u.outputAudioTokens) details.push(`Audio out: ${numFmt.format(u.outputAudioTokens)}`);
+  if (u.thoughtsTokens) details.push(`Pensamiento: ${numFmt.format(u.thoughtsTokens)}`);
+  if (details.length) {
+    tokenBadge.title = details.join(' · ');
+  }
+}
+
+btnResetTokens.addEventListener('click', () => {
+  renderUsage({ totalTokens: 0, inputTokens: 0, outputTokens: 0, lastTurn: { totalTokens: 0 } });
+  if (ws && ws.readyState === 1) {
+    ws.send(JSON.stringify({ type: 'reset_usage' }));
+  }
 });
 
 // Load saved settings & server defaults

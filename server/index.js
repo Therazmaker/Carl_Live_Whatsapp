@@ -170,6 +170,11 @@ wss.on('connection', (ws) => {
           break;
         }
 
+        case 'reset_usage': {
+          gemini.resetUsage();
+          break;
+        }
+
         default:
           break;
       }

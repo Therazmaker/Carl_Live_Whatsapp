@@ -587,3 +587,43 @@ select:focus {
   display: flex;
   gap: 8px;
 }
+
+.pill-tokens {
+  border-color: rgba(6, 182, 212, 0.45);
+  background: rgba(6, 182, 212, 0.14);
+  color: #67e8f9;
+  font-variant-numeric: tabular-nums;
+}
+
+.token-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.75);
+  border: 1px solid var(--border);
+}
+
+.token-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 68px;
+}
+
+.token-label {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.token-stat strong {
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  color: #e2e8f0;
+}
+

@@ -18,6 +18,7 @@
     <div class="status-pills">
       <span id="waBadge" class="pill pill-muted">WhatsApp: Conectando...</span>
       <span id="geminiBadge" class="pill pill-muted">Gemini Live: Inactivo</span>
+      <span id="tokenBadge" class="pill pill-tokens" title="Tokens consumidos en la sesión">Tokens: 0</span>
     </div>
   </header>
 
@@ -131,6 +132,27 @@
         <div class="voice-controls">
           <button id="btnMute" class="btn btn-ghost btn-sm" disabled>Silenciar micrófono</button>
         </div>
+      </div>
+
+      <!-- Contador de tokens en tiempo real -->
+      <div class="token-bar">
+        <div class="token-stat">
+          <span class="token-label">Total sesión</span>
+          <strong id="tokTotal">0</strong>
+        </div>
+        <div class="token-stat">
+          <span class="token-label">Entrada</span>
+          <strong id="tokInput">0</strong>
+        </div>
+        <div class="token-stat">
+          <span class="token-label">Salida</span>
+          <strong id="tokOutput">0</strong>
+        </div>
+        <div class="token-stat">
+          <span class="token-label">Último turno</span>
+          <strong id="tokLast">0</strong>
+        </div>
+        <button id="btnResetTokens" class="btn btn-ghost btn-xs" title="Reiniciar contador de tokens">Reiniciar</button>
       </div>
 
       <div id="errorBanner" class="error-banner hidden"></div>

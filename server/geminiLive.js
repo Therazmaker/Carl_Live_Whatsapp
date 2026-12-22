@@ -114,6 +114,31 @@ export class GeminiLiveBridge {
     this.isOpen = false;
     this.autoAnnounce = true;
     this.confirmBeforeSend = true;
+    this.usage = this._createEmptyUsage();
+  }
+
+  _createEmptyUsage() {
+    return {
+      totalTokens: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      inputAudioTokens: 0,
+      inputTextTokens: 0,
+      outputAudioTokens: 0,
+      outputTextTokens: 0,
+      thoughtsTokens: 0,
+      turns: 0,
+      lastTurn: {
+        totalTokens: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+      },
+    };
+  }
+
+  resetUsage() {
+    this.usage = this._createEmptyUsage();
+    this.onEvent({ type: 'gemini_usage', usage: this.usage });
   }
 
   async connect({
@@ -282,6 +307,10 @@ Avisa al usuario brevemente en voz alta quién escribió y qué dice, y pregúnt
       }
     }
 
+    if (message.usageMetadata) {
+      this._recordUsage(message.usageMetadata);
+    }
+
     if (message.toolCall?.functionCalls?.length) {
       const functionResponses = [];
 
@@ -304,6 +333,46 @@ Avisa al usuario brevemente en voz alta quién escribió y qué dice, y pregúnt
         this.session.sendToolResponse({ functionResponses });
       }
     }
+  }
+
+  _recordUsage(meta) {
+    const input = Number(meta.promptTokenCount || 0) + Number(meta.toolUsePromptTokenCount || 0);
+    const output = Number(meta.responseTokenCount || 0);
+    const thoughts = Number(meta.thoughtsTokenCount || 0);
+    const total = Number(meta.totalTokenCount || input + output + thoughts);
+
+    let inAudio = 0;
+    let inText = 0;
+    for (const d of meta.promptTokensDetails || []) {
+      const count = Number(d.tokenCount || 0);
+      if (d.modality === 'AUDIO') inAudio += count;
+      else if (d.modality === 'TEXT') inText += count;
+    }
+
+    let outAudio = 0;
+    let outText = 0;
+    for (const d of meta.responseTokensDetails || []) {
+      const count = Number(d.tokenCount || 0);
+      if (d.modality === 'AUDIO') outAudio += count;
+      else if (d.modality === 'TEXT') outText += count;
+    }
+
+    this.usage.inputTokens += input;
+    this.usage.outputTokens += output;
+    this.usage.thoughtsTokens += thoughts;
+    this.usage.totalTokens += total;
+    this.usage.inputAudioTokens += inAudio;
+    this.usage.inputTextTokens += inText;
+    this.usage.outputAudioTokens += outAudio;
+    this.usage.outputTextTokens += outText;
+    this.usage.turns += 1;
+    this.usage.lastTurn = {
+      totalTokens: total,
+      inputTokens: input,
+      outputTokens: output,
+    };
+
+    this.onEvent({ type: 'gemini_usage', usage: this.usage });
   }
 
   async _executeTool(name, args) {
