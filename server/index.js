@@ -117,7 +117,7 @@ app.get('/api/status', (_req, res) => {
 });
 
 app.post('/api/whatsapp/reconnect', async (_req, res) => {
-  whatsapp.start().catch(() => {});
+  whatsapp.start({ manual: true }).catch(() => {});
   res.json({ ok: true });
 });
 

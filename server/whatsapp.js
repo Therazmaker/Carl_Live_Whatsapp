@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import makeWASocket, {
+  Browsers,
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
@@ -113,6 +114,9 @@ export class WhatsAppBridge extends EventEmitter {
     this.contacts = new Map();
     this.reconnectTimer = null;
     this.isStarting = false;
+    this.connId = 0;
+    this.reconnectAttempts = 0;
+    this.connectedAt = 0;
     this.logger = pino({ level: 'silent' });
 
     if (this.store) {
@@ -184,10 +188,39 @@ export class WhatsAppBridge extends EventEmitter {
     return true;
   }
 
-  async start() {
+  _cleanupSocket(sock) {
+    if (!sock) return;
+    try {
+      sock.ev.removeAllListeners();
+    } catch {
+      // ignore
+    }
+    try {
+      sock.ws?.close?.();
+    } catch {
+      // ignore
+    }
+    try {
+      sock.end?.(undefined);
+    } catch {
+      // ignore
+    }
+  }
+
+  async start({ manual = false } = {}) {
+    if (manual) {
+      this.reconnectAttempts = 0;
+    }
     if (this.isStarting) return;
     this.isStarting = true;
     clearTimeout(this.reconnectTimer);
+
+    const myConnId = ++this.connId;
+    if (this.sock) {
+      this._cleanupSocket(this.sock);
+      this.sock = null;
+    }
+
     this._setStatus('connecting');
 
     try {
@@ -204,9 +237,13 @@ export class WhatsAppBridge extends EventEmitter {
         auth: state,
         version,
         logger: this.logger,
-        browser: ['WhatsApp Gemini Live PC', 'Chrome', '1.0.0'],
+        browser: Browsers.windows('Chrome'),
         syncFullHistory: false,
+        shouldSyncHistoryMessage: () => false,
         markOnlineOnConnect: false,
+        keepAliveIntervalMs: 25000,
+        connectTimeoutMs: 60000,
+        retryRequestDelayMs: 2000,
       });
 
       this.sock = sock;
@@ -214,12 +251,14 @@ export class WhatsAppBridge extends EventEmitter {
       sock.ev.on('creds.update', saveCreds);
 
       sock.ev.on('contacts.upsert', (contacts) => {
+        if (myConnId !== this.connId) return;
         for (const c of contacts) {
           this._upsertContact(c.id, c.name || c.notify || c.verifiedName);
         }
       });
 
       sock.ev.on('contacts.update', (updates) => {
+        if (myConnId !== this.connId) return;
         for (const c of updates) {
           if (c.id) {
             this._upsertContact(c.id, c.name || c.notify || c.verifiedName);
@@ -228,6 +267,7 @@ export class WhatsAppBridge extends EventEmitter {
       });
 
       sock.ev.on('connection.update', async (update) => {
+        if (myConnId !== this.connId) return;
         const { connection, lastDisconnect, qr } = update;
 
         if (qr) {
@@ -244,33 +284,97 @@ export class WhatsAppBridge extends EventEmitter {
         }
 
         if (connection === 'open') {
+          this.connectedAt = Date.now();
+          this.reconnectAttempts = 0;
           this.user = {
             id: sock.user?.id ? jidNormalizedUser(sock.user.id) : null,
             lid: sock.user?.lid ? jidNormalizedUser(sock.user.lid) : null,
             name: sock.user?.name || 'Mi WhatsApp',
             phone: sock.user?.id ? phoneFromJid(sock.user.id) : '',
           };
+          console.log(`[WhatsApp] Conectado como ${this.user.name} (+${this.user.phone})`);
           this._setStatus('connected');
         }
 
         if (connection === 'close') {
-          const statusCode = new Boom(lastDisconnect?.error)?.output?.statusCode;
-          const loggedOut = statusCode === DisconnectReason.loggedOut;
-          this.user = null;
-          this.sock = null;
+          const boomErr = lastDisconnect?.error ? new Boom(lastDisconnect.error) : null;
+          const statusCode = boomErr?.output?.statusCode;
+          const errMsg = lastDisconnect?.error?.message || boomErr?.message || 'desconocido';
+          console.log(`[WhatsApp] Conexión cerrada (código=${statusCode ?? 'N/A'}): ${errMsg}`);
 
-          if (loggedOut) {
-            this._setStatus('disconnected', { reason: 'Sesión cerrada en WhatsApp' });
-          } else {
-            this._setStatus('connecting', { reason: 'Reconectando con WhatsApp...' });
+          this._cleanupSocket(sock);
+          if (this.sock === sock) {
+            this.sock = null;
+          }
+          this.user = null;
+
+          // 1. Logged out or forbidden -> stop and ask for fresh QR
+          if (
+            statusCode === DisconnectReason.loggedOut ||
+            statusCode === DisconnectReason.forbidden
+          ) {
+            this._setStatus('disconnected', {
+              reason: `Sesión cerrada por WhatsApp (código ${statusCode}). Pulsa "Cerrar sesión" y escanea un nuevo QR.`,
+            });
+            return;
+          }
+
+          // 2. Replaced by another open instance -> DO NOT loop!
+          if (statusCode === DisconnectReason.connectionReplaced) {
+            this._setStatus('disconnected', {
+              reason:
+                'Sesión reemplazada (código 440): hay otra ventana de esta app abierta con la misma sesión. Ciérrala y pulsa "Reconectar".',
+            });
+            return;
+          }
+
+          // 3. Corrupted local auth_info -> stop and advise reset
+          if (
+            statusCode === DisconnectReason.badSession ||
+            statusCode === DisconnectReason.multideviceMismatch
+          ) {
+            this._setStatus('disconnected', {
+              reason: `Sesión dañada o desincronizada (código ${statusCode}). Pulsa "Cerrar sesión" para generar un QR limpio.`,
+            });
+            return;
+          }
+
+          // 4. Normal post-QR restartRequired (515) -> reconnect once quickly
+          if (statusCode === DisconnectReason.restartRequired) {
+            this._setStatus('connecting', {
+              reason: 'Reiniciando conexión tras vincular (515)...',
+            });
             this.reconnectTimer = setTimeout(() => {
               this.start().catch(() => {});
-            }, 3000);
+            }, 1500);
+            return;
           }
+
+          // 5. Transient disconnect -> exponential backoff, stop after 5 rapid retries
+          if (this.connectedAt && Date.now() - this.connectedAt > 20000) {
+            this.reconnectAttempts = 0;
+          }
+          this.reconnectAttempts += 1;
+
+          if (this.reconnectAttempts > 5) {
+            this._setStatus('disconnected', {
+              reason: `Se desconectó varias veces seguidas (último código: ${statusCode ?? 'N/A'} - ${errMsg}). Pulsa "Reconectar" o "Cerrar sesión" para volver a vincular.`,
+            });
+            return;
+          }
+
+          const delayMs = Math.min(3000 * Math.pow(2, this.reconnectAttempts - 1), 20000);
+          this._setStatus('connecting', {
+            reason: `Reconectando en ${Math.round(delayMs / 1000)}s (intento ${this.reconnectAttempts}/5, código ${statusCode ?? 'N/A'})...`,
+          });
+          this.reconnectTimer = setTimeout(() => {
+            this.start().catch(() => {});
+          }, delayMs);
         }
       });
 
       sock.ev.on('messages.upsert', async ({ messages, type }) => {
+        if (myConnId !== this.connId) return;
         if (type !== 'notify' && type !== 'append') return;
 
         for (const msg of messages) {
