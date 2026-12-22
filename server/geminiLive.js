@@ -1,4 +1,140 @@
 import { GoogleGenAI, Modality, Type } from '@google/genai';
+import { createEmptyUsage } from './store.js';
+
+// Tarifas oficiales de pago en USD por 1 millón de tokens (Google AI Studio)
+const MODEL_RATES_USD_PER_M = {
+  'gemini-live-1': {
+    inAudio: 3.0,
+    inText: 0.75,
+    cachedAudio: 0.15,
+    cachedText: 0.0375,
+    outAudio: 12.0,
+    outText: 4.5,
+  },
+  'gemini-2.5-flash-native-audio-preview-12-2025': {
+    inAudio: 3.0,
+    inText: 0.5,
+    cachedAudio: 0.15,
+    cachedText: 0.05,
+    outAudio: 12.0,
+    outText: 2.0,
+  },
+  'gemini-3.5-flash-lite': {
+    inAudio: 0.3,
+    inText: 0.3,
+    cachedAudio: 0.03,
+    cachedText: 0.03,
+    outAudio: 2.5,
+    outText: 2.5,
+  },
+};
+
+export function getRatesForModel(model) {
+  return MODEL_RATES_USD_PER_M[model] || MODEL_RATES_USD_PER_M['gemini-live-1'];
+}
+
+export function calculateTurnCostUsd(meta, model = 'gemini-live-1') {
+  const rates = getRatesForModel(model);
+  const inputTotal = Number(meta.promptTokenCount || 0) + Number(meta.toolUsePromptTokenCount || 0);
+  const cachedTotal = Number(meta.cachedContentTokenCount || 0);
+  const outputTotal = Number(meta.responseTokenCount || meta.candidatesTokenCount || 0);
+  const thoughtsTotal = Number(meta.thoughtsTokenCount || 0);
+
+  let inAudio = 0;
+  let inText = 0;
+  for (const d of meta.promptTokensDetails || []) {
+    const c = Number(d.tokenCount || 0);
+    if (d.modality === 'AUDIO') inAudio += c;
+    else inText += c;
+  }
+
+  let outAudio = 0;
+  let outText = 0;
+  for (const d of meta.responseTokensDetails || []) {
+    const c = Number(d.tokenCount || 0);
+    if (d.modality === 'AUDIO') outAudio += c;
+    else outText += c;
+  }
+
+  // Subtract cached tokens proportionally if present
+  const nonCachedInAudio =
+    inAudio + inText > 0
+      ? Math.max(0, inAudio - (cachedTotal * inAudio) / (inAudio + inText))
+      : 0;
+  const nonCachedInText =
+    inAudio + inText > 0
+      ? Math.max(0, inText - (cachedTotal * inText) / (inAudio + inText))
+      : Math.max(0, inputTotal - cachedTotal);
+
+  let inputCostUsd = 0;
+  if (inAudio + inText > 0) {
+    inputCostUsd =
+      (nonCachedInAudio * rates.inAudio +
+        nonCachedInText * rates.inText +
+        cachedTotal * rates.cachedAudio) /
+      1_000_000;
+  } else {
+    // Fallback when modality breakdown is omitted
+    inputCostUsd =
+      (Math.max(0, inputTotal - cachedTotal) * rates.inAudio + cachedTotal * rates.cachedAudio) /
+      1_000_000;
+  }
+
+  let outputCostUsd = 0;
+  if (outAudio + outText > 0) {
+    outputCostUsd =
+      (outAudio * rates.outAudio + (outText + thoughtsTotal) * rates.outText) / 1_000_000;
+  } else {
+    outputCostUsd = ((outputTotal + thoughtsTotal) * rates.outAudio) / 1_000_000;
+  }
+
+  return {
+    costUsd: inputCostUsd + outputCostUsd,
+    inAudio,
+    inText,
+    outAudio,
+    outText,
+    inputTotal,
+    outputTotal,
+    thoughtsTotal,
+    cachedTotal,
+    totalTokens: Number(meta.totalTokenCount || inputTotal + outputTotal + thoughtsTotal),
+  };
+}
+
+export async function transcribeVoiceNote({ apiKey, buffer, mimeType = 'audio/ogg' }) {
+  if (!apiKey || !apiKey.trim()) {
+    throw new Error('Falta GEMINI_API_KEY para transcribir notas de voz');
+  }
+  const cleanMime = mimeType.split(';')[0].trim() || 'audio/ogg';
+  const model = 'gemini-3.5-flash-lite';
+  const ai = new GoogleGenAI({ apiKey: apiKey.trim() });
+
+  const response = await ai.models.generateContent({
+    model,
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          {
+            inlineData: {
+              mimeType: cleanMime,
+              data: buffer.toString('base64'),
+            },
+          },
+          {
+            text: 'Transcribe esta nota de voz de WhatsApp en el idioma en que fue hablada (normalmente español). Devuelve únicamente la transcripción limpia, sin comillas ni explicaciones.',
+          },
+        ],
+      },
+    ],
+  });
+
+  const text = (response.text || '').trim();
+  const meta = response.usageMetadata || {};
+  const cost = calculateTurnCostUsd(meta, model);
+  return { text, usage: cost };
+}
 
 function buildSystemInstruction({ confirmBeforeSend = true } = {}) {
   const confirmationRule = confirmBeforeSend
@@ -9,8 +145,9 @@ function buildSystemInstruction({ confirmBeforeSend = true } = {}) {
 Habla siempre en español natural, cercano y conciso (respuestas cortas pensadas para escucharse por voz, sin formato markdown ni listas largas).
 
 Cómo debes comportarte:
-1. MENSAJES ENTRANTES: Cuando recibas una notificación del sistema con el prefijo "[NUEVO MENSAJE DE WHATSAPP]", interrumpe brevemente el silencio y dile al usuario en voz alta quién escribió y qué dice el mensaje de forma clara y rápida. Termina preguntando brevemente si quiere responder o ignorarlo.
-   - Ejemplo: "Te escribió Mamá: ¿a qué hora llegas a cenar hoy? ¿Quieres responder o lo ignoramos?"
+1. MENSAJES ENTRANTES: Cuando recibas una notificación del sistema con el prefijo "[NUEVO MENSAJE DE WHATSAPP]", interrumpe brevemente el silencio y dile al usuario en voz alta quién escribió (o en qué grupo lo mencionaron) y qué dice el mensaje de forma clara y rápida. Si es una nota de voz transcrita, menciona que fue una nota de voz. Termina preguntando brevemente si quiere responder o ignorarlo.
+   - Ejemplo privado: "Te escribió Mamá: ¿a qué hora llegas a cenar hoy? ¿Quieres responder o lo ignoramos?"
+   - Ejemplo grupo: "En el grupo Familia, Carlos te mencionó: Josú, ¿traes el pan? ¿Quieres responder o lo ignoramos?"
 2. IGNORAR MENSAJES: Si el usuario dice "ignóralo", "déjalo", "no respondas" o similar, llama a la herramienta ignore_message y responde algo muy breve como "Listo, ignorado".
 3. RESPONDER O ENVIAR MENSAJES: Si el usuario dicta una respuesta o pide enviar un mensaje a alguien, usa la herramienta send_whatsapp_message.
    ${confirmationRule}
@@ -24,7 +161,7 @@ const WHATSAPP_TOOLS = [
       {
         name: 'get_recent_messages',
         description:
-          'Obtiene los mensajes recientes de WhatsApp recibidos o enviados durante esta sesión.',
+          'Obtiene los mensajes recientes de WhatsApp recibidos o enviados (incluye historial guardado).',
         parameters: {
           type: Type.OBJECT,
           properties: {
@@ -59,7 +196,7 @@ const WHATSAPP_TOOLS = [
       },
       {
         name: 'list_contacts',
-        description: 'Lista los contactos y grupos recientes conocidos en WhatsApp.',
+        description: 'Lista los contactos y grupos guardados en WhatsApp.',
         parameters: {
           type: Type.OBJECT,
           properties: {},
@@ -107,38 +244,30 @@ const WHATSAPP_TOOLS = [
 ];
 
 export class GeminiLiveBridge {
-  constructor({ whatsapp, onEvent }) {
+  constructor({ whatsapp, store, onEvent, onUsageChange }) {
     this.whatsapp = whatsapp;
+    this.store = store || null;
     this.onEvent = onEvent;
+    this.onUsageChange = onUsageChange || null;
     this.session = null;
     this.isOpen = false;
+    this.model = 'gemini-live-1';
     this.autoAnnounce = true;
     this.confirmBeforeSend = true;
-    this.usage = this._createEmptyUsage();
   }
 
-  _createEmptyUsage() {
+  getUsageSnapshot() {
+    const u = this.store ? this.store.getUsage() : createEmptyUsage();
+    const rate = this.store?.getSettings()?.usdToPen || 3.75;
     return {
-      totalTokens: 0,
-      inputTokens: 0,
-      outputTokens: 0,
-      inputAudioTokens: 0,
-      inputTextTokens: 0,
-      outputAudioTokens: 0,
-      outputTextTokens: 0,
-      thoughtsTokens: 0,
-      turns: 0,
+      ...u,
+      usdToPen: rate,
+      costPen: u.costUsd * rate,
       lastTurn: {
-        totalTokens: 0,
-        inputTokens: 0,
-        outputTokens: 0,
+        ...u.lastTurn,
+        costPen: (u.lastTurn?.costUsd || 0) * rate,
       },
     };
-  }
-
-  resetUsage() {
-    this.usage = this._createEmptyUsage();
-    this.onEvent({ type: 'gemini_usage', usage: this.usage });
   }
 
   async connect({
@@ -154,6 +283,7 @@ export class GeminiLiveBridge {
 
     await this.close();
 
+    this.model = model;
     this.autoAnnounce = Boolean(autoAnnounce);
     this.confirmBeforeSend = Boolean(confirmBeforeSend);
 
@@ -248,13 +378,15 @@ export class GeminiLiveBridge {
     if (!this.session || !this.isOpen || !this.autoAnnounce) return;
 
     const fromLabel = msg.isGroup
-      ? `${msg.senderName} en el grupo "${msg.chatName}"`
+      ? `${msg.senderName} en el grupo "${msg.chatName}"${msg.mentionedMe ? ' (TE MENCIONÓ)' : ''}`
       : msg.chatName || msg.senderName;
+
+    const typeHint = msg.isVoiceNote ? 'Tipo: Nota de voz transcrita\n' : '';
 
     const prompt = `[NUEVO MENSAJE DE WHATSAPP]
 ID: ${msg.id}
 De: ${fromLabel} (JID: ${msg.jid})
-Mensaje: "${msg.text}"
+${typeHint}Mensaje: "${msg.text}"
 Avisa al usuario brevemente en voz alta quién escribió y qué dice, y pregúntale si quiere responder o ignorarlo.`;
 
     this.session.sendClientContent({
@@ -336,43 +468,35 @@ Avisa al usuario brevemente en voz alta quién escribió y qué dice, y pregúnt
   }
 
   _recordUsage(meta) {
-    const input = Number(meta.promptTokenCount || 0) + Number(meta.toolUsePromptTokenCount || 0);
-    const output = Number(meta.responseTokenCount || 0);
-    const thoughts = Number(meta.thoughtsTokenCount || 0);
-    const total = Number(meta.totalTokenCount || input + output + thoughts);
+    const turn = calculateTurnCostUsd(meta, this.model);
+    const usage = this.store ? this.store.getUsage() : createEmptyUsage();
 
-    let inAudio = 0;
-    let inText = 0;
-    for (const d of meta.promptTokensDetails || []) {
-      const count = Number(d.tokenCount || 0);
-      if (d.modality === 'AUDIO') inAudio += count;
-      else if (d.modality === 'TEXT') inText += count;
-    }
-
-    let outAudio = 0;
-    let outText = 0;
-    for (const d of meta.responseTokensDetails || []) {
-      const count = Number(d.tokenCount || 0);
-      if (d.modality === 'AUDIO') outAudio += count;
-      else if (d.modality === 'TEXT') outText += count;
-    }
-
-    this.usage.inputTokens += input;
-    this.usage.outputTokens += output;
-    this.usage.thoughtsTokens += thoughts;
-    this.usage.totalTokens += total;
-    this.usage.inputAudioTokens += inAudio;
-    this.usage.inputTextTokens += inText;
-    this.usage.outputAudioTokens += outAudio;
-    this.usage.outputTextTokens += outText;
-    this.usage.turns += 1;
-    this.usage.lastTurn = {
-      totalTokens: total,
-      inputTokens: input,
-      outputTokens: output,
+    usage.inputTokens += turn.inputTotal;
+    usage.outputTokens += turn.outputTotal;
+    usage.thoughtsTokens += turn.thoughtsTotal;
+    usage.cachedInputTokens += turn.cachedTotal;
+    usage.totalTokens += turn.totalTokens;
+    usage.inputAudioTokens += turn.inAudio;
+    usage.inputTextTokens += turn.inText;
+    usage.outputAudioTokens += turn.outAudio;
+    usage.outputTextTokens += turn.outText;
+    usage.costUsd += turn.costUsd;
+    usage.turns += 1;
+    usage.lastTurn = {
+      totalTokens: turn.totalTokens,
+      inputTokens: turn.inputTotal,
+      outputTokens: turn.outputTotal,
+      costUsd: turn.costUsd,
     };
 
-    this.onEvent({ type: 'gemini_usage', usage: this.usage });
+    if (this.store) {
+      this.store.setUsage(usage);
+    }
+    if (this.onUsageChange) {
+      this.onUsageChange();
+    } else {
+      this.onEvent({ type: 'gemini_usage', usage: this.getUsageSnapshot() });
+    }
   }
 
   async _executeTool(name, args) {
@@ -390,6 +514,9 @@ Avisa al usuario brevemente en voz alta quién escribió y qué dice, y pregúnt
               id: m.id,
               chat: m.chatName,
               sender: m.senderName,
+              isGroup: m.isGroup,
+              mentionedMe: m.mentionedMe,
+              isVoiceNote: m.isVoiceNote,
               fromMe: m.fromMe,
               text: m.text,
               state: m.state,
@@ -402,11 +529,7 @@ Avisa al usuario brevemente en voz alta quién escribió y qué dice, y pregúnt
         }
 
         case 'get_chat_history': {
-          const history = this.whatsapp.getChatHistory(
-            args.contact_name_or_phone,
-            args.limit || 10
-          );
-          return history;
+          return this.whatsapp.getChatHistory(args.contact_name_or_phone, args.limit || 10);
         }
 
         case 'list_contacts': {

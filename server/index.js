@@ -4,8 +4,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { WebSocketServer } from 'ws';
+import { LocalStore, createEmptyUsage } from './store.js';
 import { WhatsAppBridge } from './whatsapp.js';
-import { GeminiLiveBridge } from './geminiLive.js';
+import { GeminiLiveBridge, transcribeVoiceNote } from './geminiLive.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '..', 'public');
@@ -15,8 +16,23 @@ const app = express();
 app.use(express.json());
 app.use(express.static(PUBLIC_DIR));
 
-const whatsapp = new WhatsAppBridge();
+const store = new LocalStore();
 const activeClients = new Set(); // { ws, gemini }
+let runtimeApiKey = process.env.GEMINI_API_KEY?.trim() || '';
+
+function getUsageSnapshot() {
+  const u = store.getUsage();
+  const rate = store.getSettings().usdToPen || 3.75;
+  return {
+    ...u,
+    usdToPen: rate,
+    costPen: u.costUsd * rate,
+    lastTurn: {
+      ...u.lastTurn,
+      costPen: (u.lastTurn?.costUsd || 0) * rate,
+    },
+  };
+}
 
 function broadcast(payload) {
   const raw = JSON.stringify(payload);
@@ -26,6 +42,31 @@ function broadcast(payload) {
     }
   }
 }
+
+function broadcastUsage() {
+  broadcast({ type: 'gemini_usage', usage: getUsageSnapshot() });
+}
+
+const whatsapp = new WhatsAppBridge({
+  store,
+  transcribeAudio: async (buffer, mimeType) => {
+    const apiKey = runtimeApiKey || process.env.GEMINI_API_KEY?.trim();
+    if (!apiKey) return '';
+    const { text, usage } = await transcribeVoiceNote({ apiKey, buffer, mimeType });
+    if (usage) {
+      const current = store.getUsage();
+      current.inputTokens += usage.inputTotal;
+      current.outputTokens += usage.outputTotal;
+      current.totalTokens += usage.totalTokens;
+      current.inputAudioTokens += usage.inAudio;
+      current.voiceNoteTokens = (current.voiceNoteTokens || 0) + usage.totalTokens;
+      current.costUsd += usage.costUsd;
+      store.setUsage(current);
+      broadcastUsage();
+    }
+    return text;
+  },
+});
 
 whatsapp.on('status', (state) => {
   broadcast({ type: 'wa_status', data: state });
@@ -55,13 +96,23 @@ app.get('/api/config', (_req, res) => {
     hasEnvApiKey: Boolean(process.env.GEMINI_API_KEY?.trim()),
     defaultModel: process.env.GEMINI_MODEL || 'gemini-live-1',
     defaultVoice: process.env.GEMINI_VOICE || 'Aoede',
+    settings: store.getSettings(),
   });
+});
+
+app.post('/api/settings', (req, res) => {
+  const updated = store.updateSettings(req.body || {});
+  broadcast({ type: 'settings_updated', settings: updated });
+  broadcastUsage();
+  res.json({ ok: true, settings: updated });
 });
 
 app.get('/api/status', (_req, res) => {
   res.json({
     whatsapp: whatsapp.getState(),
-    messages: whatsapp.getRecentMessages({ limit: 50 }),
+    messages: whatsapp.getRecentMessages({ limit: 60 }),
+    settings: store.getSettings(),
+    usage: getUsageSnapshot(),
   });
 });
 
@@ -76,11 +127,13 @@ app.post('/api/whatsapp/logout', async (_req, res) => {
 });
 
 app.post('/api/simulate-message', (req, res) => {
-  const { senderName, phone, text } = req.body || {};
+  const { senderName, phone, text, isGroup, groupName } = req.body || {};
   const msg = whatsapp.simulateIncomingMessage({
     senderName: senderName || 'Mamá',
     phone: phone || '51999888777',
     text: text || 'Hola, ¿a qué hora llegas hoy?',
+    isGroup: Boolean(isGroup),
+    groupName: groupName || 'Familia',
   });
   res.json({ ok: true, message: msg });
 });
@@ -96,6 +149,8 @@ const wss = new WebSocketServer({ server, path: '/ws' });
 wss.on('connection', (ws) => {
   const gemini = new GeminiLiveBridge({
     whatsapp,
+    store,
+    onUsageChange: () => broadcastUsage(),
     onEvent: (event) => {
       if (ws.readyState === 1) {
         ws.send(JSON.stringify(event));
@@ -106,12 +161,13 @@ wss.on('connection', (ws) => {
   const client = { ws, gemini };
   activeClients.add(client);
 
-  // Send initial WhatsApp state & recent messages
   ws.send(
     JSON.stringify({
       type: 'init',
       whatsapp: whatsapp.getState(),
-      messages: whatsapp.getRecentMessages({ limit: 50 }),
+      messages: whatsapp.getRecentMessages({ limit: 60 }),
+      settings: store.getSettings(),
+      usage: getUsageSnapshot(),
     })
   );
 
@@ -126,7 +182,8 @@ wss.on('connection', (ws) => {
     try {
       switch (msg.type) {
         case 'gemini_start': {
-          const apiKey = msg.apiKey?.trim() || process.env.GEMINI_API_KEY?.trim();
+          const apiKey = msg.apiKey?.trim() || runtimeApiKey || process.env.GEMINI_API_KEY?.trim();
+          if (apiKey) runtimeApiKey = apiKey;
           await gemini.connect({
             apiKey,
             model: msg.model || process.env.GEMINI_MODEL || 'gemini-live-1',
@@ -171,7 +228,8 @@ wss.on('connection', (ws) => {
         }
 
         case 'reset_usage': {
-          gemini.resetUsage();
+          store.setUsage(createEmptyUsage());
+          broadcastUsage();
           break;
         }
 

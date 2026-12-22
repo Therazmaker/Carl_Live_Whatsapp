@@ -3,6 +3,7 @@ const $ = (id) => document.getElementById(id);
 const waBadge = $('waBadge');
 const geminiBadge = $('geminiBadge');
 const tokenBadge = $('tokenBadge');
+const tokCostPen = $('tokCostPen');
 const tokTotal = $('tokTotal');
 const tokInput = $('tokInput');
 const tokOutput = $('tokOutput');
@@ -21,9 +22,15 @@ const apiKeyInput = $('apiKeyInput');
 const envKeyHint = $('envKeyHint');
 const modelSelect = $('modelSelect');
 const voiceSelect = $('voiceSelect');
+const myNamesInput = $('myNamesInput');
+const usdToPenInput = $('usdToPenInput');
 const chkAutoAnnounce = $('chkAutoAnnounce');
+const chkGroupOnlyMentions = $('chkGroupOnlyMentions');
+const chkTranscribeVoice = $('chkTranscribeVoice');
 const chkConfirmSend = $('chkConfirmSend');
 const configDrawer = $('configDrawer');
+const simIsGroup = $('simIsGroup');
+const simGroupName = $('simGroupName');
 
 const orb = $('orb');
 const orbRing = orb.querySelector('.orb-ring');
@@ -151,6 +158,8 @@ function renderMessages() {
       };
       const [label, cls] = stateLabels[m.state] || ['Recibido', 'tag-ignored'];
       const simTag = m.simulated ? '<span class="state-tag tag-sim">Simulado</span>' : '';
+      const mentionTag = m.mentionedMe ? '<span class="state-tag tag-mention">@Te mencionaron</span>' : '';
+      const voiceTag = m.isVoiceNote ? '<span class="state-tag tag-voice">Nota de voz</span>' : '';
 
       return `
         <div class="msg-card ${m.fromMe ? 'from-me' : ''} state-${m.state}">
@@ -158,6 +167,8 @@ function renderMessages() {
             <span class="msg-sender">${escapeHtml(senderLabel)}</span>
             <div class="msg-meta">
               ${simTag}
+              ${mentionTag}
+              ${voiceTag}
               <span class="state-tag ${cls}">${label}</span>
               <span>${time}</span>
             </div>
@@ -368,6 +379,12 @@ function connectSocket() {
         renderWhatsAppState(msg.whatsapp);
         messages = msg.messages || [];
         renderMessages();
+        if (msg.settings) applySettingsToUi(msg.settings);
+        if (msg.usage) renderUsage(msg.usage);
+        break;
+
+      case 'settings_updated':
+        if (msg.settings) applySettingsToUi(msg.settings);
         break;
 
       case 'wa_status':
@@ -523,19 +540,69 @@ $('btnWaLogout').addEventListener('click', () => {
   }
 });
 
+simIsGroup.addEventListener('change', () => {
+  simGroupName.classList.toggle('hidden', !simIsGroup.checked);
+});
+
 $('simForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const senderName = $('simSender').value.trim();
   const text = $('simText').value.trim();
+  const isGroup = simIsGroup.checked;
+  const groupName = simGroupName.value.trim() || 'Familia';
   if (!text) return;
   await fetch('/api/simulate-message', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ senderName, text }),
+    body: JSON.stringify({ senderName, text, isGroup, groupName }),
   });
 });
 
+function applySettingsToUi(s) {
+  if (!s) return;
+  if (typeof s.groupOnlyMentions === 'boolean') {
+    chkGroupOnlyMentions.checked = s.groupOnlyMentions;
+  }
+  if (typeof s.transcribeVoiceNotes === 'boolean') {
+    chkTranscribeVoice.checked = s.transcribeVoiceNotes;
+  }
+  if (Array.isArray(s.myNames)) {
+    myNamesInput.value = s.myNames.join(', ');
+  }
+  if (s.usdToPen) {
+    usdToPenInput.value = s.usdToPen;
+  }
+}
+
+async function saveServerSettings() {
+  const payload = {
+    groupOnlyMentions: chkGroupOnlyMentions.checked,
+    transcribeVoiceNotes: chkTranscribeVoice.checked,
+    myNames: myNamesInput.value,
+    usdToPen: Number(usdToPenInput.value) || 3.75,
+  };
+  try {
+    await fetch('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    // ignore
+  }
+}
+
+chkGroupOnlyMentions.addEventListener('change', saveServerSettings);
+chkTranscribeVoice.addEventListener('change', saveServerSettings);
+myNamesInput.addEventListener('change', saveServerSettings);
+usdToPenInput.addEventListener('change', saveServerSettings);
+
 const numFmt = new Intl.NumberFormat('es-PE');
+
+function formatPen(amount, decimals = 4) {
+  const val = Number(amount || 0);
+  return `S/ ${val.toFixed(decimals)}`;
+}
 
 function renderUsage(u) {
   if (!u) return;
@@ -543,24 +610,33 @@ function renderUsage(u) {
   const input = u.inputTokens || 0;
   const output = u.outputTokens || 0;
   const last = u.lastTurn?.totalTokens || 0;
+  const costPen = Number(u.costPen || 0);
+  const costUsd = Number(u.costUsd || 0);
 
-  tokenBadge.textContent = `Tokens: ${numFmt.format(total)}`;
+  tokenBadge.textContent = `Tokens: ${numFmt.format(total)} · ${formatPen(costPen, 3)}`;
+  tokCostPen.textContent = formatPen(costPen, 4);
   tokTotal.textContent = numFmt.format(total);
   tokInput.textContent = numFmt.format(input);
   tokOutput.textContent = numFmt.format(output);
   tokLast.textContent = numFmt.format(last);
 
-  const details = [];
+  const details = [`≈ $${costUsd.toFixed(4)} USD (TC ${u.usdToPen || 3.75})`];
   if (u.inputAudioTokens) details.push(`Audio in: ${numFmt.format(u.inputAudioTokens)}`);
   if (u.outputAudioTokens) details.push(`Audio out: ${numFmt.format(u.outputAudioTokens)}`);
+  if (u.voiceNoteTokens) details.push(`Notas de voz: ${numFmt.format(u.voiceNoteTokens)}`);
   if (u.thoughtsTokens) details.push(`Pensamiento: ${numFmt.format(u.thoughtsTokens)}`);
-  if (details.length) {
-    tokenBadge.title = details.join(' · ');
-  }
+  tokenBadge.title = details.join(' · ');
 }
 
 btnResetTokens.addEventListener('click', () => {
-  renderUsage({ totalTokens: 0, inputTokens: 0, outputTokens: 0, lastTurn: { totalTokens: 0 } });
+  renderUsage({
+    totalTokens: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    costPen: 0,
+    costUsd: 0,
+    lastTurn: { totalTokens: 0 },
+  });
   if (ws && ws.readyState === 1) {
     ws.send(JSON.stringify({ type: 'reset_usage' }));
   }
