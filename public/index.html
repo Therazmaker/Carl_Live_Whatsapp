@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WhatsApp + Gemini Live (PC)</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-icon">WA</div>
+      <div>
+        <h1>WhatsApp + Gemini Live</h1>
+        <p class="subtitle">Asistente de voz en tiempo real para tu PC</p>
+      </div>
+    </div>
+    <div class="status-pills">
+      <span id="waBadge" class="pill pill-muted">WhatsApp: Conectando...</span>
+      <span id="geminiBadge" class="pill pill-muted">Gemini Live: Inactivo</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- Columna Izquierda: WhatsApp -->
+    <section class="panel wa-panel">
+      <div class="panel-header">
+        <h2>WhatsApp</h2>
+        <div class="panel-actions">
+          <button id="btnWaReconnect" class="btn btn-ghost btn-sm" title="Reconectar WhatsApp">Reconectar</button>
+          <button id="btnWaLogout" class="btn btn-danger-ghost btn-sm" title="Cerrar sesión y generar nuevo QR">Cerrar sesión</button>
+        </div>
+      </div>
+
+      <!-- Zona QR / Cuenta conectada -->
+      <div id="waQrBox" class="qr-box hidden">
+        <p class="qr-title">Escanea este QR desde WhatsApp en tu celular</p>
+        <p class="qr-hint">WhatsApp &rarr; Dispositivos vinculados &rarr; Vincular un dispositivo</p>
+        <img id="waQrImg" alt="Código QR de WhatsApp" />
+      </div>
+
+      <div id="waConnectedBox" class="connected-box hidden">
+        <div class="dot-live"></div>
+        <div>
+          <strong id="waUserName">WhatsApp conectado</strong>
+          <div id="waUserPhone" class="muted-sm"></div>
+        </div>
+      </div>
+
+      <div id="waInfoBox" class="info-box">
+        Iniciando conexión con WhatsApp Web...
+      </div>
+
+      <!-- Simulador para probar Gemini Live al instante -->
+      <details class="sim-drawer">
+        <summary>Probar sin celular (simular mensaje entrante)</summary>
+        <form id="simForm" class="sim-form">
+          <input id="simSender" type="text" placeholder="Remitente (ej: Mamá)" value="Mamá" required />
+          <input id="simText" type="text" placeholder="Mensaje entrante..." value="Hola, ¿a qué hora llegas a cenar hoy?" required />
+          <button type="submit" class="btn btn-secondary btn-sm">Simular llegada</button>
+        </form>
+      </details>
+
+      <!-- Bandeja de mensajes recientes -->
+      <div class="inbox-header">
+        <h3>Mensajes de esta sesión</h3>
+        <span id="unreadBadge" class="count-badge">0 sin leer</span>
+      </div>
+      <div id="messageList" class="message-list">
+        <div class="empty-state">
+          Cuando lleguen mensajes a tu WhatsApp aparecerán aquí y Gemini Live te los leerá en voz alta.
+        </div>
+      </div>
+    </section>
+
+    <!-- Columna Derecha: Gemini Live -->
+    <section class="panel gemini-panel">
+      <div class="panel-header">
+        <h2>Gemini Live (Voz)</h2>
+        <button id="btnToggleConfig" class="btn btn-ghost btn-sm">Configuración</button>
+      </div>
+
+      <!-- Configuración -->
+      <div id="configDrawer" class="config-drawer">
+        <div class="form-row">
+          <label for="apiKeyInput">Gemini API Key <span id="envKeyHint" class="hint-tag hidden">Detectada en .env</span></label>
+          <input id="apiKeyInput" type="password" placeholder="AIza... (o déjalo vacío si está en .env)" autocomplete="off" />
+        </div>
+        <div class="form-grid">
+          <div class="form-row">
+            <label for="modelSelect">Modelo Live</label>
+            <select id="modelSelect">
+              <option value="gemini-live-1">gemini-live-1 (Recomendado GA)</option>
+              <option value="gemini-2.5-flash-native-audio-preview-12-2025">gemini-2.5-flash-native-audio-preview-12-2025</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="voiceSelect">Voz</label>
+            <select id="voiceSelect">
+              <option value="Aoede">Aoede</option>
+              <option value="Puck">Puck</option>
+              <option value="Charon">Charon</option>
+              <option value="Kore">Kore</option>
+              <option value="Fenrir">Fenrir</option>
+            </select>
+          </div>
+        </div>
+        <div class="toggles">
+          <label class="toggle">
+            <input id="chkAutoAnnounce" type="checkbox" checked />
+            <span>Anunciar en voz alta cada mensaje nuevo que llegue</span>
+          </label>
+          <label class="toggle">
+            <input id="chkConfirmSend" type="checkbox" checked />
+            <span>Pedir mi confirmación antes de enviar un mensaje</span>
+          </label>
+        </div>
+      </div>
+
+      <!-- Control central de voz -->
+      <div class="voice-stage">
+        <div id="orb" class="orb">
+          <div class="orb-ring"></div>
+          <button id="btnLiveToggle" class="orb-btn">
+            <span id="btnLiveLabel">Iniciar Voz</span>
+          </button>
+        </div>
+        <p id="voiceHint" class="voice-hint">
+          Pulsa <strong>Iniciar Voz</strong> para activar el micrófono y hablar con Gemini Live.
+        </p>
+        <div class="voice-controls">
+          <button id="btnMute" class="btn btn-ghost btn-sm" disabled>Silenciar micrófono</button>
+        </div>
+      </div>
+
+      <div id="errorBanner" class="error-banner hidden"></div>
+
+      <!-- Transcripción y acciones en vivo -->
+      <div class="inbox-header">
+        <h3>Conversación y acciones</h3>
+        <button id="btnClearLog" class="btn btn-ghost btn-xs">Limpiar</button>
+      </div>
+      <div id="transcriptLog" class="transcript-log">
+        <div class="empty-state">
+          Aquí verás en tiempo real lo que hablas, lo que responde Gemini y los mensajes que envíe o ignore.
+        </div>
+      </div>
+
+      <!-- Entrada de texto opcional -->
+      <form id="textForm" class="text-form">
+        <input id="textInput" type="text" placeholder="También puedes escribirle a Gemini Live aquí..." disabled />
+        <button id="btnSendText" type="submit" class="btn btn-primary btn-sm" disabled>Enviar</button>
+      </form>
+    </section>
+  </main>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
