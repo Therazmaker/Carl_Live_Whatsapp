@@ -5,7 +5,7 @@ title WhatsApp + Gemini Live PC
 where node >nul 2>nul
 if %errorlevel% neq 0 (
     echo [ERROR] Node.js no esta instalado.
-    echo Descargalo gratis desde https://nodejs.org (version LTS 20 o superior).
+    echo Descargalo gratis desde https://nodejs.org - version LTS 20 o superior.
     pause
     exit /b 1
 )
