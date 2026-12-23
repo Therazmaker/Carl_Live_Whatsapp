@@ -107,7 +107,9 @@ function renderWhatsAppState(state) {
     waBadge.className = 'pill pill-ok';
     waConnectedBox.classList.remove('hidden');
     waUserName.textContent = state.user?.name || 'WhatsApp conectado';
-    waUserPhone.textContent = state.user?.phone ? `+${state.user.phone}` : '';
+    const phonePart = state.user?.phone ? `+${state.user.phone}` : '';
+    const contactsPart = `${state.contactCount || 0} contactos sincronizados`;
+    waUserPhone.textContent = phonePart ? `${phonePart} · ${contactsPart}` : contactsPart;
   } else if (state.status === 'qr' && state.qrDataUrl) {
     waBadge.textContent = 'WhatsApp: Escanea QR';
     waBadge.className = 'pill pill-warn';

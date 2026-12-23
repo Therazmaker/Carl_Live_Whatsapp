@@ -128,7 +128,7 @@ export class LocalStore {
   }
 
   setContacts(contactsArray) {
-    this.data.contacts = contactsArray.slice(0, 500);
+    this.data.contacts = contactsArray.slice(0, 5000);
     this.scheduleSave();
   }
 

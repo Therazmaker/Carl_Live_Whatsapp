@@ -195,8 +195,23 @@ const WHATSAPP_TOOLS = [
         },
       },
       {
+        name: 'search_contacts',
+        description:
+          'Busca contactos o grupos de WhatsApp por nombre, apodo o número en toda la agenda sincronizada.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            query: {
+              type: Type.STRING,
+              description: 'Nombre parcial o número a buscar (ej: "Carlos Entel", "Mamá").',
+            },
+          },
+          required: ['query'],
+        },
+      },
+      {
         name: 'list_contacts',
-        description: 'Lista los contactos y grupos guardados en WhatsApp.',
+        description: 'Lista los contactos y grupos recientes guardados en WhatsApp.',
         parameters: {
           type: Type.OBJECT,
           properties: {},
@@ -532,9 +547,24 @@ Avisa al usuario brevemente en voz alta quién escribió y qué dice, y pregúnt
           return this.whatsapp.getChatHistory(args.contact_name_or_phone, args.limit || 10);
         }
 
+        case 'search_contacts': {
+          const matches = this.whatsapp.searchContacts(args.query || '', 15);
+          return {
+            ok: true,
+            totalSyncedContacts: this.whatsapp.contacts.size,
+            matches: matches.map((c) => ({
+              name: c.name,
+              phone: c.phone,
+              jid: c.jid,
+              isGroup: c.isGroup,
+            })),
+          };
+        }
+
         case 'list_contacts': {
           return {
             ok: true,
+            totalSyncedContacts: this.whatsapp.contacts.size,
             contacts: this.whatsapp.listContacts().map((c) => ({
               name: c.name,
               phone: c.phone,

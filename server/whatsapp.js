@@ -239,7 +239,6 @@ export class WhatsAppBridge extends EventEmitter {
         logger: this.logger,
         browser: Browsers.windows('Chrome'),
         syncFullHistory: false,
-        shouldSyncHistoryMessage: () => false,
         markOnlineOnConnect: false,
         keepAliveIntervalMs: 25000,
         connectTimeoutMs: 60000,
@@ -250,11 +249,110 @@ export class WhatsAppBridge extends EventEmitter {
 
       sock.ev.on('creds.update', saveCreds);
 
+      sock.ev.on('messaging-history.set', ({ chats = [], contacts = [], messages = [] }) => {
+        if (myConnId !== this.connId) return;
+        let addedContacts = 0;
+
+        for (const c of contacts) {
+          const jid = c.id || c.jid;
+          const name = c.name || c.notify || c.verifiedName;
+          if (jid && name) {
+            this._upsertContact(jid, name, jid.endsWith('@g.us'), false);
+            addedContacts++;
+          }
+        }
+
+        for (const ch of chats) {
+          const jid = ch.id;
+          const name = ch.name || ch.subject || ch.conversationName;
+          if (jid && name) {
+            this._upsertContact(jid, name, jid.endsWith('@g.us'), false);
+            addedContacts++;
+          }
+        }
+
+        // Import up to 80 most recent historical messages silently (without announcing aloud)
+        const recentHistory = messages.slice(-80);
+        for (const msg of recentHistory) {
+          if (!msg?.message) continue;
+          const remoteJid = msg.key?.remoteJid;
+          if (!remoteJid || remoteJid === 'status@broadcast' || remoteJid.endsWith('@newsletter')) {
+            continue;
+          }
+          const text = extractMessageText(msg.message);
+          if (!text) continue;
+          const fromMe = Boolean(msg.key?.fromMe);
+          const isGroup = remoteJid.endsWith('@g.us');
+          const participantJid = msg.key?.participant || remoteJid;
+          const senderPhone = phoneFromJid(participantJid);
+          const chatName =
+            this.contacts.get(remoteJid)?.name || (!isGroup ? msg.pushName : null) || phoneFromJid(remoteJid);
+          const senderName = fromMe
+            ? 'Tú'
+            : msg.pushName || this.contacts.get(participantJid)?.name || senderPhone;
+          const timestamp = msg.messageTimestamp
+            ? Number(msg.messageTimestamp) * 1000
+            : Date.now();
+
+          if (!isGroup && !fromMe && msg.pushName) {
+            this._upsertContact(remoteJid, msg.pushName, false, false);
+          }
+
+          const record = {
+            id: msg.key?.id || `hist_${timestamp}_${Math.random().toString(36).slice(2, 6)}`,
+            jid: remoteJid,
+            chatName,
+            senderName,
+            senderPhone,
+            isGroup,
+            isVoiceNote: Boolean(unwrapMessage(msg.message)?.audioMessage),
+            transcribed: false,
+            mentionedMe: false,
+            fromMe,
+            text,
+            timestamp,
+            state: fromMe ? 'sent' : 'read',
+            simulated: false,
+          };
+          this._recordMessage(record, false, false);
+        }
+
+        this.messages.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+        if (this.messages.length > 300) {
+          this.messages = this.messages.slice(-300);
+        }
+        this._persist();
+        console.log(
+          `[WhatsApp] Historial sincronizado: ${this.contacts.size} contactos, ${this.messages.length} mensajes.`
+        );
+        this.emit('status', this.getState());
+        this.emit('messages_updated', this.messages.slice(-60));
+      });
+
+      sock.ev.on('chats.upsert', (chats) => {
+        if (myConnId !== this.connId) return;
+        for (const ch of chats) {
+          if (ch.id && (ch.name || ch.subject)) {
+            this._upsertContact(ch.id, ch.name || ch.subject, ch.id.endsWith('@g.us'));
+          }
+        }
+      });
+
+      sock.ev.on('chats.update', (updates) => {
+        if (myConnId !== this.connId) return;
+        for (const ch of updates) {
+          if (ch.id && (ch.name || ch.subject)) {
+            this._upsertContact(ch.id, ch.name || ch.subject, ch.id.endsWith('@g.us'));
+          }
+        }
+      });
+
       sock.ev.on('contacts.upsert', (contacts) => {
         if (myConnId !== this.connId) return;
         for (const c of contacts) {
           this._upsertContact(c.id, c.name || c.notify || c.verifiedName);
         }
+        this.emit('status', this.getState());
       });
 
       sock.ev.on('contacts.update', (updates) => {
@@ -294,6 +392,21 @@ export class WhatsAppBridge extends EventEmitter {
           };
           console.log(`[WhatsApp] Conectado como ${this.user.name} (+${this.user.phone})`);
           this._setStatus('connected');
+
+          // Fetch all participating groups so group names are immediately searchable
+          sock
+            .groupFetchAllParticipating()
+            .then((groups) => {
+              if (myConnId !== this.connId || !groups) return;
+              for (const [jid, meta] of Object.entries(groups)) {
+                if (meta?.subject) {
+                  this._upsertContact(jid, meta.subject, true, false);
+                }
+              }
+              this._persist();
+              this.emit('status', this.getState());
+            })
+            .catch(() => {});
         }
 
         if (connection === 'close') {
@@ -478,7 +591,7 @@ export class WhatsAppBridge extends EventEmitter {
     }
   }
 
-  _upsertContact(jid, name, isGroup = jid?.endsWith('@g.us')) {
+  _upsertContact(jid, name, isGroup = jid?.endsWith('@g.us'), shouldPersist = true) {
     if (!jid || jid === 'status@broadcast') return;
     const prev = this.contacts.get(jid) || {
       jid,
@@ -493,7 +606,7 @@ export class WhatsAppBridge extends EventEmitter {
       isGroup: Boolean(isGroup),
       lastTimestamp: Date.now(),
     });
-    this._persist();
+    if (shouldPersist) this._persist();
   }
 
   _persist() {
@@ -502,15 +615,16 @@ export class WhatsAppBridge extends EventEmitter {
     this.store.setMessages(this.messages);
   }
 
-  _recordMessage(record, shouldNotifyIncoming = true) {
+  _recordMessage(record, shouldNotifyIncoming = true, shouldPersist = true) {
     if (this.messages.some((m) => m.id === record.id)) return;
     this.messages.push(record);
     if (this.messages.length > 300) {
       this.messages.shift();
     }
-    this._persist();
-
-    this.emit('message', record);
+    if (shouldPersist) {
+      this._persist();
+      this.emit('message', record);
+    }
 
     if (shouldNotifyIncoming && this._shouldAnnounceMessage(record)) {
       this.emit('incoming_message', record);
@@ -589,7 +703,35 @@ export class WhatsAppBridge extends EventEmitter {
   listContacts() {
     return Array.from(this.contacts.values())
       .sort((a, b) => (b.lastTimestamp || 0) - (a.lastTimestamp || 0))
-      .slice(0, 60);
+      .slice(0, 80);
+  }
+
+  searchContacts(query, limit = 15) {
+    const q = normalizeText(query || '');
+    const digits = (query || '').replace(/[^\d]/g, '');
+    const tokens = q.split(/\s+/).filter(Boolean);
+    if (!q && !digits) return this.listContacts().slice(0, limit);
+
+    const scored = [];
+    for (const c of this.contacts.values()) {
+      const nameNorm = normalizeText(c.name || '');
+      let score = 0;
+      if (nameNorm === q) score = 100;
+      else if (digits && c.phone && c.phone.includes(digits)) score = 95;
+      else if (nameNorm.includes(q)) score = 80;
+      else if (tokens.length && tokens.every((t) => nameNorm.includes(t))) score = 70;
+      else if (tokens.length > 1) {
+        const matched = tokens.filter((t) => nameNorm.includes(t)).length;
+        if (matched > 0) score = Math.round((matched / tokens.length) * 55);
+      }
+
+      if (score > 0) {
+        scored.push({ contact: c, score });
+      }
+    }
+
+    scored.sort((a, b) => b.score - a.score || (b.contact.lastTimestamp || 0) - (a.contact.lastTimestamp || 0));
+    return scored.slice(0, limit).map((s) => s.contact);
   }
 
   resolveRecipient(target) {
@@ -602,20 +744,12 @@ export class WhatsAppBridge extends EventEmitter {
       );
     }
 
-    const q = normalizeText(raw);
-
-    let best = null;
-    for (const contact of this.contacts.values()) {
-      const nameNorm = normalizeText(contact.name);
-      if (nameNorm === q || contact.phone === raw.replace(/[^\d]/g, '')) {
-        return contact;
-      }
-      if (!best && nameNorm && (nameNorm.includes(q) || q.includes(nameNorm))) {
-        best = contact;
-      }
+    const matches = this.searchContacts(raw, 1);
+    if (matches.length) {
+      return matches[0];
     }
-    if (best) return best;
 
+    const q = normalizeText(raw);
     for (let i = this.messages.length - 1; i >= 0; i--) {
       const m = this.messages[i];
       if (normalizeText(m.chatName).includes(q) || normalizeText(m.senderName).includes(q)) {
